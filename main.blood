@@ -1,0 +1,64 @@
+namespace opencode_os_blood
+
+const DEFAULT_ROOT: str = "../opencode-os/public"
+const PORT: u16 = 4174u16
+
+@derive(std.Json)
+struct Health {
+    ok: bool,
+    app: str,
+}
+
+@derive(std.Json)
+struct Bootstrap {
+    app: str,
+    version: str,
+    root: str,
+    port: u16,
+}
+
+fn web_root() -> str {
+    DEFAULT_ROOT
+}
+
+fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let root: std.path.OsPath = std.path.OsPath.from_str(web_root())
+    let path: str = std.bytes.to_str(req.path()) ?? "/"
+    let reply: http.StaticReply = http.open_static_file(root, path, req)
+    reply.into_response(16_777_216u64)
+}
+
+layer Desktop.Server: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 0u32)?
+        b.add(.Get, "/api/bootstrap", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(_) {
+            return serve_static(req)
+        }
+        match req.route_id() {
+            0u32 => http.Response.json(200u16, Health { ok: true, app: "opencode-os" }),
+            1u32 => http.Response.json(200u16, Bootstrap {
+                app: "OpenCode OS",
+                version: "1.0.0",
+                root: web_root(),
+                port: PORT,
+            }),
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Desktop.Server } {
+        std.sys.Stdio.eprintln("OpenCode OS (Blood) listening on http://127.0.0.1:4174\n")
+        http.serve(PORT)?
+    }
+}
+
+test "health encodes as json" {
+    let encoded: str = std.json.encode(Health { ok: true, app: "opencode-os" })
+    assert encoded.contains("\"ok\":true")
+}
