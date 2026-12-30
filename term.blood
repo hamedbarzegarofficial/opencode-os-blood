@@ -1,0 +1,64 @@
+namespace opencode_os_blood
+
+/// A shell session on a pseudo-terminal, ready for the WebSocket bridge.
+pub struct ShellSession {
+    pub pty: pty.Pty,
+}
+
+/// Spawns an interactive shell on a fresh pty of `rows` x `cols`.
+pub fn spawn_shell(rows: u16, cols: u16) -> ShellSession needs { pty.PtySys } fails { std.sys.IoError } {
+    let opts = pty.SpawnOptions.new(pty.WinSize.new(rows, cols))
+    let p = pty.Pty.spawn("/bin/bash", ["--norc", "--noprofile", "-i"], opts)?
+    ShellSession { pty: p }
+}
+
+/// Writes owner input to the shell.
+pub fn write_input(mut s: ShellSession, data: [u8]) -> () needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    s.pty.write_all(data)?
+}
+
+/// Reads whatever output is ready within `timeout_ns`.
+pub fn read_output(mut s: ShellSession, mut buf: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    s.pty.read_within(mut buf, std.time.nanos(timeout_ns))?
+}
+
+/// Resizes the terminal.
+pub fn resize(s: ShellSession, rows: u16, cols: u16) -> () needs { pty.PtySys } fails { std.sys.IoError } {
+    s.pty.resize(pty.WinSize.new(rows, cols))?
+}
+
+/// Ends the session.
+pub fn close_session(move s: ShellSession) -> () needs { pty.PtySys, std.os.Libc } {
+    let _ = pty.Pty.kill_and_close(move s.pty)
+}
+
+/// Reads output until `needle` appears or `timeout_ns` passes.
+pub fn read_until(mut s: ShellSession, mut buf: std.bytes.Bytes, needle: str, timeout_ns: u64) -> Option<str> needs { pty.PtySys, std.os.Libc } {
+    let start: u64 = std.perf.now_ns()
+    loop {
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) {
+            return .Some(text.clone())
+        }
+        let now: u64 = std.perf.now_ns()
+        if now - start >= timeout_ns {
+            return .None
+        }
+        let n: u64 = s.pty.read_within(mut buf, std.time.nanos(timeout_ns - (now - start))) ?? 0u64
+        if n == 0u64 {
+            return .None
+        }
+    }
+}
+
+test "resize reaches the shell" {
+    provide { pty.PtySys, std.os.Libc, std.sys.ProcSys } {
+        let s = spawn_shell(24u16, 80u16)?
+        defer close_session(move s)
+        resize(s, 40u16, 120u16)?
+        write_input(mut s, std.bytes.of_str("stty size\n"))?
+        let buf = std.bytes.Bytes.new()
+        let text: str = read_until(mut s, mut buf, "40 120", 5_000_000_000u64) ?? "timed out"
+        assert text.contains("40 120")
+    }
+}

@@ -46,6 +46,12 @@ struct FsFile {
 }
 
 @derive(std.Json)
+struct TermProbe {
+    ok: bool,
+    output: str,
+}
+
+@derive(std.Json)
 struct System {
     host: str,
     platform: str,
@@ -227,6 +233,28 @@ fn api_fs_read(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
     http.Response.json(200u16, FsFile { path: rel, content, bytes: bytes.len() })
 }
 
+fn api_term_probe() -> http.Response needs { pty.PtySys, std.os.Libc } {
+    let s = try {
+        spawn_shell(24u16, 80u16)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "PTY unavailable"),
+    }
+    defer close_session(move s)
+    resize(s, 30u16, 100u16) ?? ()
+    let wrote = try {
+        write_input(mut s, std.bytes.of_str("echo BLOOD_TERM_OK\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        return json_error(500u16, "PTY write failed")
+    }
+    let buf = std.bytes.Bytes.new()
+    let text: str = read_until(mut s, mut buf, "BLOOD_TERM_OK", 2_000_000_000u64) ?? ""
+    http.Response.json(200u16, TermProbe { ok: text.contains("BLOOD_TERM_OK"), output: text.clone() })
+}
+
 // ---------------------------------------------------------------- server
 
 fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -236,13 +264,14 @@ fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
     reply.into_response(16_777_216u64)
 }
 
-layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env } {
+layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 0u32)?
         b.add(.Get, "/api/bootstrap", 1u32)?
         b.add(.Get, "/api/system", 2u32)?
         b.add(.Get, "/api/fs/list", 3u32)?
         b.add(.Get, "/api/fs/read", 4u32)?
+        b.add(.Get, "/api/term/probe", 5u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -260,13 +289,14 @@ layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env } {
             2u32 => api_system(),
             3u32 => api_fs_list(mut req),
             4u32 => api_fs_read(mut req),
+            5u32 => api_term_probe(),
             _ => http.Response.status(404u16),
         }
     }
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, Desktop.Server } {
+    provide { std.sys.Host, pty.PtySys, Desktop.Server } {
         std.sys.Stdio.eprintln("OpenCode OS (Blood) listening on http://127.0.0.1:4174\n")
         http.serve(PORT)?
     }
