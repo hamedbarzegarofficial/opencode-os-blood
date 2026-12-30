@@ -51,6 +51,26 @@ struct TermProbe {
     output: str,
 }
 
+@derive(std.Json, Copy)
+struct TermOpened {
+    id: u64,
+}
+
+@derive(std.Json)
+struct TermCaps {
+    mode: str,
+}
+
+@derive(std.Json, Copy)
+struct TermOk {
+    ok: bool,
+}
+
+@derive(std.Json)
+struct TermOutput {
+    data: str,
+}
+
 @derive(std.Json)
 struct System {
     host: str,
@@ -255,6 +275,148 @@ fn api_term_probe() -> http.Response needs { pty.PtySys, std.os.Libc } {
     http.Response.json(200u16, TermProbe { ok: text.contains("BLOOD_TERM_OK"), output: text.clone() })
 }
 
+// ---------------------------------------------------------------- terminal sessions
+
+fn term_id_of(req: http.Request) -> u64 {
+    std.num.parse_u64(query_param(std.bytes.to_str(req.query()) ?? "", "id")) ?? 0u64
+}
+
+fn drain_session(mut st: TermState) -> Option<str> needs { pty.PtySys, std.os.Libc } {
+    let taken = move st.session
+    match move taken {
+        .Some(sess) => {
+            let _ = read_output(mut sess, mut st.out, 0u64) ?? 0u64
+            st.session = .Some(sess)
+            let text: str = std.bytes.Bytes.into_str_lossy(move st.out)
+            st.out = std.bytes.Bytes.new()
+            .Some(text)
+        },
+        .None => {
+            st.session = .None
+            .None
+        },
+    }
+}
+
+fn api_term_open(state: std.sync.Shared<std.sync.Mutex<TermState>>) -> http.Response needs { pty.PtySys, std.os.Libc } {
+    let id: Option<u64> = std.sync.Shared.with_mutex(state, { mut st =>
+        let old = move st.session
+        match move old {
+            .Some(sess) => close_session(move sess),
+            .None => {},
+        }
+        let spawned: Option<ShellSession> = try {
+            .Some(spawn_shell(30u16, 100u16)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move spawned {
+            .Some(shell) => {
+                st.id += 1u64
+                st.out = std.bytes.Bytes.new()
+                st.session = .Some(shell)
+                .Some(st.id)
+            },
+            .None => {
+                st.session = .None
+                .None
+            },
+        }
+    })
+    match id {
+        .Some(n) => http.Response.json(200u16, TermOpened { id: n }),
+        .None => json_error(500u16, "PTY unavailable"),
+    }
+}
+
+fn api_term_output(state: std.sync.Shared<std.sync.Mutex<TermState>>, req: http.Request) -> http.Response needs { pty.PtySys, std.os.Libc } {
+    let id = term_id_of(req)
+    let data: Option<str> = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.id == id {
+            drain_session(mut st)
+        } else {
+            .None
+        }
+    })
+    match data {
+        .Some(text) => http.Response.json(200u16, TermOutput { data: text }),
+        .None => json_error(404u16, "No such session"),
+    }
+}
+
+fn api_term_input(state: std.sync.Shared<std.sync.Mutex<TermState>>, req: http.Request) -> http.Response needs { pty.PtySys, std.os.Libc } {
+    let id = term_id_of(req)
+    let data = query_param(std.bytes.to_str(req.query()) ?? "", "data")
+    let ok: bool = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.id == id {
+            let taken = move st.session
+            match move taken {
+                .Some(sess) => {
+                    let res = try {
+                        write_input(mut sess, std.bytes.of_str(data))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    st.session = .Some(sess)
+                    res
+                },
+                .None => {
+                    st.session = .None
+                    false
+                },
+            }
+        } else {
+            false
+        }
+    })
+    http.Response.json(200u16, TermOk { ok })
+}
+
+fn api_term_resize(state: std.sync.Shared<std.sync.Mutex<TermState>>, req: http.Request) -> http.Response needs { pty.PtySys } {
+    let id = term_id_of(req)
+    let q = std.bytes.to_str(req.query()) ?? ""
+    let rows = std.num.parse_u64(query_param(q, "rows")) ?? 0u64
+    let cols = std.num.parse_u64(query_param(q, "cols")) ?? 0u64
+    let ok: bool = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.id == id && rows > 0u64 && rows <= 65535u64 && cols > 0u64 && cols <= 65535u64 {
+            let taken = move st.session
+            match move taken {
+                .Some(sess) => {
+                    let res = try {
+                        resize(sess, rows.to_u16(), cols.to_u16())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    st.session = .Some(sess)
+                    res
+                },
+                .None => {
+                    st.session = .None
+                    false
+                },
+            }
+        } else {
+            false
+        }
+    })
+    http.Response.json(200u16, TermOk { ok })
+}
+
+fn api_term_close(state: std.sync.Shared<std.sync.Mutex<TermState>>) -> http.Response needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let taken = move st.session
+        match move taken {
+            .Some(sess) => close_session(move sess),
+            .None => {},
+        }
+        st.session = .None
+        st.id = 0u64
+    })
+    http.Response.json(200u16, TermOk { ok: true })
+}
+
 // ---------------------------------------------------------------- server
 
 fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -264,7 +426,7 @@ fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
     reply.into_response(16_777_216u64)
 }
 
-layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 0u32)?
         b.add(.Get, "/api/bootstrap", 1u32)?
@@ -272,6 +434,12 @@ layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.
         b.add(.Get, "/api/fs/list", 3u32)?
         b.add(.Get, "/api/fs/read", 4u32)?
         b.add(.Get, "/api/term/probe", 5u32)?
+        b.add(.Post, "/api/term/open", 6u32)?
+        b.add(.Get, "/api/term/output", 7u32)?
+        b.add(.Post, "/api/term/input", 8u32)?
+        b.add(.Post, "/api/term/resize", 9u32)?
+        b.add(.Post, "/api/term/close", 10u32)?
+        b.add(.Get, "/api/term/caps", 11u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -290,15 +458,30 @@ layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.
             3u32 => api_fs_list(mut req),
             4u32 => api_fs_read(mut req),
             5u32 => api_term_probe(),
+            6u32 => api_term_open(state),
+            7u32 => api_term_output(state, req),
+            8u32 => api_term_input(state, req),
+            9u32 => api_term_resize(state, req),
+            10u32 => api_term_close(state),
+            11u32 => http.Response.json(200u16, TermCaps { mode: "poll" }),
             _ => http.Response.status(404u16),
         }
     }
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, pty.PtySys, Desktop.Server } {
-        std.sys.Stdio.eprintln("OpenCode OS (Blood) listening on http://127.0.0.1:4174\n")
-        http.serve(PORT)?
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let state: std.sync.Shared<std.sync.Mutex<TermState>> = std.sync.Shared.new_mutex(new_term_state())
+        defer std.sync.Shared.release_mutex_with(move state, { move v =>
+            match move v.session {
+                .Some(sess) => close_session(move sess),
+                .None => {},
+            }
+        })
+        provide { Desktop.Server(state) } {
+            std.sys.Stdio.eprintln("OpenCode OS (Blood) listening on http://127.0.0.1:4174\n")
+            http.serve(PORT)?
+        }
     }
 }
 

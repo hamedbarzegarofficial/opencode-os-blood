@@ -51,6 +51,17 @@ pub fn read_until(mut s: ShellSession, mut buf: std.bytes.Bytes, needle: str, ti
     }
 }
 
+/// Mutable state shared by the terminal endpoints (one shell per server).
+pub struct TermState {
+    pub session: Option<ShellSession>,
+    pub out: std.bytes.Bytes,
+    pub id: u64,
+}
+
+pub fn new_term_state() -> TermState {
+    TermState { session: .None, out: std.bytes.Bytes.new(), id: 0u64 }
+}
+
 test "resize reaches the shell" {
     provide { pty.PtySys, std.os.Libc, std.sys.ProcSys } {
         let s = spawn_shell(24u16, 80u16)?
