@@ -2,6 +2,9 @@ namespace opencode_os_blood
 
 const DEFAULT_ROOT: str = "../opencode-os/public"
 const PORT: u16 = 4174u16
+const MAX_TEXT: u64 = 2_097_152u64
+
+// ---------------------------------------------------------------- json shapes
 
 @derive(std.Json)
 struct Health {
@@ -17,9 +20,217 @@ struct Bootstrap {
     port: u16,
 }
 
+@derive(std.Json)
+struct ApiError {
+    error: str,
+}
+
+@derive(std.Json)
+struct FsEntry {
+    name: str,
+    kind: str,
+    hidden: bool,
+}
+
+@derive(std.Json)
+struct FsList {
+    path: str,
+    entries: Vec<FsEntry>,
+}
+
+@derive(std.Json)
+struct FsFile {
+    path: str,
+    content: str,
+    bytes: u64,
+}
+
+@derive(std.Json)
+struct System {
+    host: str,
+    platform: str,
+    uptime_s: u64,
+    load1: f64,
+    load5: f64,
+    load15: f64,
+    mem_total: u64,
+    mem_available: u64,
+}
+
+// ---------------------------------------------------------------- helpers
+
 fn web_root() -> str {
     DEFAULT_ROOT
 }
+
+fn workspace_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("OPENCODE_OS_ROOT") is .Some(root) {
+        return root
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return home
+    }
+    "."
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 87u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some(c - 55u8)
+    } else {
+        .None
+    }
+}
+
+fn url_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c = src[i]
+        if c == 37u8 && i + 2u64 < src.len() {
+            let hi = hex_val(src[i + 1u64])
+            let lo = hex_val(src[i + 2u64])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(h * 16u8 + l)
+                i += 3u64
+                continue
+            }
+        }
+        if c == 43u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn query_param(q: str, key: str) -> str {
+    let prefix = "${key}="
+    for pair in q.split("&") {
+        if pair.starts_with(prefix) {
+            return url_decode(pair[prefix.len()..])
+        }
+    }
+    ""
+}
+
+/// Joins `rel` under `root` and refuses anything that leaves it.
+fn resolve_under(root: str, rel: str) -> Option<str> {
+    if rel.starts_with("/") {
+        return .None
+    }
+    let full = std.path.normalize(std.path.join(root, rel))
+    if full == root || full.starts_with("${root}/") {
+        .Some(full)
+    } else {
+        .None
+    }
+}
+
+fn kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        .Dir => "dir",
+        .File => "file",
+        _ => "other",
+    }
+}
+
+fn json_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ApiError { error: message.clone() })
+}
+
+// ---------------------------------------------------------------- /proc parsing
+
+fn read_proc(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => "",
+    }
+}
+
+fn proc_value(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let rest = line[key.len()..].trim()
+            let parts = rest.split(" ")
+            if parts.len() > 0u64 {
+                return std.num.parse_u64(parts[0]) ?? 0u64
+            }
+        }
+    }
+    0u64
+}
+
+fn loadavg(text: str, idx: u64) -> f64 {
+    let parts = text.trim().split(" ")
+    if idx < parts.len() {
+        return std.num.parse_f64(parts[idx]) ?? 0.0f64
+    }
+    0.0f64
+}
+
+fn api_system() -> http.Response needs { std.sys.Fs } {
+    let uptime_text = read_proc("/proc/uptime")
+    let uptime_s = loadavg(uptime_text, 0u64).to_u64()
+    let load_text = read_proc("/proc/loadavg")
+    let mem_text = read_proc("/proc/meminfo")
+    let host = read_proc("/proc/sys/kernel/hostname").trim()
+    let release = read_proc("/proc/sys/kernel/osrelease").trim()
+    http.Response.json(200u16, System {
+        host,
+        platform: "Linux ${release}",
+        uptime_s,
+        load1: loadavg(load_text, 0u64),
+        load5: loadavg(load_text, 1u64),
+        load15: loadavg(load_text, 2u64),
+        mem_total: proc_value(mem_text, "MemTotal:") * 1024u64,
+        mem_available: proc_value(mem_text, "MemAvailable:") * 1024u64,
+    })
+}
+
+// ---------------------------------------------------------------- fs api
+
+fn api_fs_list(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rel = query_param(std.bytes.to_str(req.query()) ?? "", "path")
+    let root = workspace_root()
+    let .Some(dir) = resolve_under(root, rel) else { return json_error(400u16, "Path escapes the workspace root") }
+    let dirents = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return json_error(404u16, "Cannot list this folder"),
+    }
+    let entries = Vec.new<FsEntry>()
+    for entry in dirents {
+        entries.push(FsEntry { name: entry.name.clone(), kind: kind_name(entry.kind), hidden: entry.hidden })
+    }
+    http.Response.json(200u16, FsList { path: rel, entries })
+}
+
+fn api_fs_read(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rel = query_param(std.bytes.to_str(req.query()) ?? "", "path")
+    let root = workspace_root()
+    let .Some(file) = resolve_under(root, rel) else { return json_error(400u16, "Path escapes the workspace root") }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(file, MAX_TEXT)?
+    } catch {
+        _ => return json_error(404u16, "Cannot read this file"),
+    }
+    let content = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        _ => return json_error(415u16, "Binary file"),
+    }
+    http.Response.json(200u16, FsFile { path: rel, content, bytes: bytes.len() })
+}
+
+// ---------------------------------------------------------------- server
 
 fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
     let root: std.path.OsPath = std.path.OsPath.from_str(web_root())
@@ -28,10 +239,13 @@ fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
     reply.into_response(16_777_216u64)
 }
 
-layer Desktop.Server: http.App needs { std.sys.Fs } {
+layer Desktop.Server: http.App needs { std.sys.Fs, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 0u32)?
         b.add(.Get, "/api/bootstrap", 1u32)?
+        b.add(.Get, "/api/system", 2u32)?
+        b.add(.Get, "/api/fs/list", 3u32)?
+        b.add(.Get, "/api/fs/read", 4u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -46,6 +260,9 @@ layer Desktop.Server: http.App needs { std.sys.Fs } {
                 root: web_root(),
                 port: PORT,
             }),
+            2u32 => api_system(),
+            3u32 => api_fs_list(mut req),
+            4u32 => api_fs_read(mut req),
             _ => http.Response.status(404u16),
         }
     }
@@ -61,4 +278,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 test "health encodes as json" {
     let encoded: str = std.json.encode(Health { ok: true, app: "opencode-os" })
     assert encoded.contains("\"ok\":true")
+}
+
+test "resolve_under refuses escapes" {
+    assert resolve_under("/home/u", "../etc").is_none()
+    assert resolve_under("/home/u", "/etc").is_none()
+    assert resolve_under("/home/u", "docs/a.txt") is .Some("/home/u/docs/a.txt")
+}
+
+test "url_decode handles percent and plus" {
+    assert url_decode("a%20b+c") == "a b c"
 }
