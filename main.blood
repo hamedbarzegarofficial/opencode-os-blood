@@ -147,12 +147,9 @@ fn json_error(status: u16, message: str) -> http.Response {
 
 // ---------------------------------------------------------------- /proc parsing
 
+/// Reads a /proc file; an unreadable one becomes an empty report.
 fn read_proc(path: str) -> str needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        _ => "",
-    }
+    std.sys.Fs.read_text(path) ?? ""
 }
 
 fn proc_value(text: str, key: str) -> u64 {
@@ -204,7 +201,7 @@ fn api_fs_list(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
     let dirents = try {
         std.sys.Fs.list(dir)?
     } catch {
-        _ => return json_error(404u16, "Cannot list this folder"),
+        std.sys.IoError { .. } => return json_error(404u16, "Cannot list this folder"),
     }
     let entries = Vec.new<FsEntry>()
     for entry in dirents {
@@ -220,12 +217,12 @@ fn api_fs_read(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
     let bytes = try {
         std.sys.Fs.read_regular_bounded(file, MAX_TEXT)?
     } catch {
-        _ => return json_error(404u16, "Cannot read this file"),
+        std.sys.IoError { .. } => return json_error(404u16, "Cannot read this file"),
     }
     let content = try {
         std.bytes.to_str(bytes.view_of())?
     } catch {
-        _ => return json_error(415u16, "Binary file"),
+        std.Malformed { .. } => return json_error(415u16, "Binary file"),
     }
     http.Response.json(200u16, FsFile { path: rel, content, bytes: bytes.len() })
 }
