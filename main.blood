@@ -368,7 +368,7 @@ fn api_fs_list(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
         }
         entries.push(FsEntry { name: entry.name.clone(), kind: kind_name(entry.kind), size, mtime, ext: ext_of(entry.name) })
     }
-    http.Response.json(200u16, FsList { path: rel, entries })
+    http.Response.json(200u16, FsList { path: rel.clone(), entries })
 }
 
 fn api_fs_download(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
@@ -398,7 +398,7 @@ fn api_fs_stat(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
         std.sys.IoError { .. } => return json_error(404u16, "No such file"),
     }
     http.Response.json(200u16, FsStat {
-        path: rel,
+        path: rel.clone(),
         kind: kind_name(st.kind),
         size: st.len,
         mtime: st.modified.ns.to_u64() / 1_000_000u64,
@@ -419,7 +419,7 @@ fn api_fs_read(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
     } catch {
         std.Malformed { .. } => return json_error(415u16, "Binary file"),
     }
-    http.Response.json(200u16, FsFile { path: rel, content, bytes: bytes.len() })
+    http.Response.json(200u16, FsFile { path: rel.clone(), content, bytes: bytes.len() })
 }
 
 fn api_term_probe() -> http.Response needs { pty.PtySys, std.os.Libc } {
@@ -442,6 +442,510 @@ fn api_term_probe() -> http.Response needs { pty.PtySys, std.os.Libc } {
     let buf = std.bytes.Bytes.new()
     let text: str = read_until(mut s, mut buf, "BLOOD_TERM_OK", 2_000_000_000u64) ?? ""
     http.Response.json(200u16, TermProbe { ok: text.contains("BLOOD_TERM_OK"), output: text.clone() })
+}
+
+// ---------------------------------------------------------------- mutations
+
+@derive(std.Json)
+struct PathReq {
+    path: str,
+}
+
+@derive(std.Json)
+struct RenameReq {
+    path: str,
+    name: str,
+}
+
+@derive(std.Json)
+struct OpReq {
+    op: str,
+    paths: Vec<str>,
+    dest: str,
+}
+
+@derive(std.Json)
+struct TrashReq {
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
+struct IdsReq {
+    ids: Vec<str>,
+}
+
+@derive(std.Json)
+struct WriteReq {
+    path: str,
+    content: str,
+    baseMtime: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct WriteRes {
+    path: str,
+    mtime: u64,
+    size: u64,
+}
+
+@derive(std.Json, Copy)
+struct OkRes {
+    ok: bool,
+}
+
+@derive(std.Json)
+struct OpResult {
+    path: str,
+    error: str,
+}
+
+@derive(std.Json)
+struct OpRes {
+    results: Vec<OpResult>,
+}
+
+@derive(std.Json)
+struct TrashItem {
+    id: str,
+    name: str,
+    original: str,
+    trashedAt: u64,
+    size: u64,
+    isDir: bool,
+}
+
+@derive(std.Json)
+struct TrashList {
+    items: Vec<TrashItem>,
+}
+
+@derive(std.Json)
+struct RecentItem {
+    path: str,
+    action: str,
+    at: u64,
+}
+
+@derive(std.Json)
+struct RecentList {
+    items: Vec<RecentItem>,
+}
+
+@derive(std.Json)
+struct AuditRes {
+    lines: Vec<str>,
+}
+
+@derive(std.Json)
+struct OpencodeRes {
+    url: str,
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000u64
+}
+
+/// A path in `dir` that does not exist yet: `name`, then `name (1).ext`, ...
+fn unique_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let ext = ext_of(name)
+    let stem = if ext.len() > 0u64 {
+        name[0u64..name.len() - ext.len() - 1u64].clone()
+    } else {
+        name.clone()
+    }
+    let i: u64 = 0u64
+    loop {
+        let candidate = if i == 0u64 {
+            std.path.join(dir, name)
+        } else {
+            let suffix = ""
+            std.text.push_u64(mut suffix, i)
+            if ext.len() > 0u64 {
+                std.path.join(dir, "${stem} (${suffix}).${ext}")
+            } else {
+                std.path.join(dir, "${stem} (${suffix})")
+            }
+        }
+        let taken = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if !taken {
+            return candidate
+        }
+        i += 1u64
+        continue
+    }
+}
+
+fn new_id() -> str {
+    let id = ""
+    std.text.push_u64(mut id, std.perf.now_ns())
+    id
+}
+
+fn ocos_dir() -> str needs { std.sys.Env } {
+    std.path.join(workspace_root(), ".ocos")
+}
+
+fn ensure_data_dirs() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = ocos_dir()
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let trash = std.path.join(dir, "trash")
+    if !std.sys.Fs.exists(trash)? {
+        std.sys.Fs.make_dir_all(trash)?
+    }
+}
+
+fn parse_body<T: std.Json>(req: http.Request) -> Option<T> {
+    let text = std.bytes.to_str(req.body_bytes()) ?? ""
+    let out: Option<T> = try {
+        .Some(std.json.decode<T>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    out
+}
+
+fn fs_rename(from: str, to: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let from_parent = std.path.parent(from) ?? "."
+    let to_parent = std.path.parent(to) ?? "."
+    let from_dir = std.os.DirFd.open_dir(from_parent)?
+    defer from_dir.close_quiet()
+    let to_dir = std.os.DirFd.open_dir(to_parent)?
+    defer to_dir.close_quiet()
+    std.os.BorrowedDirFd.rename_at_bytes(
+        std.os.DirFd.borrow_dir(from_dir),
+        std.bytes.of_str(base_name(from)),
+        std.os.DirFd.borrow_dir(to_dir),
+        std.bytes.of_str(base_name(to)),
+    )?
+}
+
+fn read_meta() -> Vec<TrashItem> needs { std.sys.Fs, std.sys.Env } {
+    let file = std.path.join(ocos_dir(), "trash.json")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    if text.len() == 0u64 {
+        return Vec.new<TrashItem>()
+    }
+    let list = try {
+        std.json.decode<TrashList>(text)?
+    } catch {
+        std.json.Bad { .. } => TrashList { items: Vec.new<TrashItem>() },
+    }
+    list.items
+}
+
+fn write_meta(move items: Vec<TrashItem>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let file = std.path.join(ocos_dir(), "trash.json")
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(TrashList { items })))?
+}
+
+fn append_recent(path: str, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ensure_data_dirs() ?? ()
+    let file = std.path.join(ocos_dir(), "recent.json")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let old = if text.len() == 0u64 {
+        Vec.new<RecentItem>()
+    } else {
+        try {
+            std.json.decode<RecentList>(text)?.items
+        } catch {
+            std.json.Bad { .. } => Vec.new<RecentItem>(),
+        }
+    }
+    let items = Vec.new<RecentItem>()
+    items.push(RecentItem { path: path.clone(), action: action.clone(), at: now_ms() })
+    for item in old {
+        if items.len() < 60u64 && item.path != path {
+            items.push(item.clone())
+        }
+    }
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(RecentList { items }))) ?? ()
+}
+
+fn append_audit(action: str, target: str, result: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ensure_data_dirs() ?? ()
+    let file = std.path.join(ocos_dir(), "audit.log")
+    let old = std.sys.Fs.read_text(file) ?? ""
+    old.push("${now_ms()} ${action} ${result} ${target}\n")
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(old)) ?? ()
+}
+
+fn api_fs_write(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(body) = parse_body<WriteReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let .Some(abs) = resolve_under(workspace_root(), body.path) else { return json_error(400u16, "Path escapes the workspace root") }
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(abs)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if existing is .Some(st) {
+        if body.baseMtime > 0u64 && st.modified.ns.to_u64() / 1_000_000u64 != body.baseMtime {
+            return json_error(409u16, "File changed on disk since it was opened")
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(abs, std.bytes.of_str(body.content))?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Cannot write file"),
+    }
+    let mtime = try {
+        std.sys.Fs.lstat(abs)?.modified.ns.to_u64() / 1_000_000u64
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    append_recent(body.path, "edited")
+    append_audit("write", body.path, "ok")
+    http.Response.json(200u16, WriteRes { path: body.path, mtime, size: body.content.len() })
+}
+
+fn api_fs_mkdir(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(body) = parse_body<PathReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let .Some(abs) = resolve_under(workspace_root(), body.path) else { return json_error(400u16, "Path escapes the workspace root") }
+    try {
+        std.sys.Fs.create_dir(abs)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(409u16, "Cannot create this folder (does it already exist?)"),
+    }
+    append_audit("mkdir", body.path, "ok")
+    http.Response.json(200u16, OkRes { ok: true })
+}
+
+fn api_fs_rename(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let .Some(body) = parse_body<RenameReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let .Some(abs) = resolve_under(workspace_root(), body.path) else { return json_error(400u16, "Path escapes the workspace root") }
+    if body.name.len() == 0u64 || body.name.contains("/") {
+        return json_error(400u16, "Invalid name")
+    }
+    let parent = std.path.parent(abs) ?? "."
+    let dest = std.path.join(parent, body.name)
+    let already = try {
+        std.sys.Fs.exists(dest)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if already {
+        return json_error(409u16, "An item with that name already exists")
+    }
+    try {
+        fs_rename(abs, dest)?
+    } catch {
+        std.os.Errno { .. } => return json_error(500u16, "Rename failed"),
+    }
+    append_audit("rename", body.path, "ok")
+    http.Response.json(200u16, OkRes { ok: true })
+}
+
+fn api_fs_op(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let .Some(body) = parse_body<OpReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let .Some(dest_dir) = resolve_under(workspace_root(), body.dest) else { return json_error(400u16, "Path escapes the workspace root") }
+    let results = Vec.new<OpResult>()
+    for rel in body.paths {
+        let resolved = resolve_under(workspace_root(), rel)
+        if resolved is .None {
+            results.push(OpResult { path: rel.clone(), error: "Path escapes the workspace root" })
+        } else {
+            let src = resolved.unwrap_or("")
+            let dest = unique_path(dest_dir, base_name(src))
+            let done = if body.op == "copy" {
+                try {
+                    let _ = std.sys.Fs.copy_file(src, dest)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            } else {
+                try {
+                    fs_rename(src, dest)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+            }
+            if done {
+                append_audit(body.op, rel, "ok")
+                results.push(OpResult { path: dest, error: "" })
+            } else {
+                results.push(OpResult { path: rel.clone(), error: "Operation failed" })
+            }
+        }
+    }
+    http.Response.json(200u16, OpRes { results })
+}
+
+fn api_fs_trash(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let .Some(body) = parse_body<TrashReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    try {
+        ensure_data_dirs()?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Cannot prepare the trash folder"),
+    }
+    let items = read_meta()
+    let results = Vec.new<OpResult>()
+    for rel in body.paths {
+        let resolved = resolve_under(workspace_root(), rel)
+        if resolved is .None {
+            results.push(OpResult { path: rel.clone(), error: "Path escapes the workspace root" })
+        } else {
+            let abs = resolved.unwrap_or("")
+            let name = base_name(abs)
+            let id = new_id()
+            let target = std.path.join(std.path.join(ocos_dir(), "trash"), "${id}-${name}")
+            let moved = try {
+                fs_rename(abs, target)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if moved {
+                items.push(TrashItem { id, name, original: rel.clone(), trashedAt: now_ms(), size: 0u64, isDir: false })
+                append_audit("trash", rel, "ok")
+                results.push(OpResult { path: rel.clone(), error: "" })
+            } else {
+                results.push(OpResult { path: rel.clone(), error: "Move to trash failed" })
+            }
+        }
+    }
+    try {
+        write_meta(move items)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Files were trashed, but the trash index could not be updated"),
+    }
+    http.Response.json(200u16, OpRes { results })
+}
+
+fn api_trash_list() -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    http.Response.json(200u16, TrashList { items: read_meta() })
+}
+
+fn wanted_id(ids: Vec<str>, id: str) -> bool {
+    for candidate in ids {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+fn api_trash_restore(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(body) = parse_body<IdsReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let items = read_meta()
+    let keep = Vec.new<TrashItem>()
+    let results = Vec.new<OpResult>()
+    for item in move items {
+        if wanted_id(body.ids, item.id) {
+            let source = std.path.join(std.path.join(ocos_dir(), "trash"), "${item.id}-${item.name}")
+            let target = std.path.join(workspace_root(), item.original)
+            let moved = try {
+                fs_rename(source, target)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if moved {
+                results.push(OpResult { path: item.original.clone(), error: "" })
+            } else {
+                results.push(OpResult { path: item.original.clone(), error: "Restore failed" })
+                keep.push(item)
+            }
+        } else {
+            keep.push(item)
+        }
+    }
+    try {
+        write_meta(move keep)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Done, but the trash index could not be updated"),
+    }
+    http.Response.json(200u16, OpRes { results })
+}
+
+fn api_trash_delete(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let .Some(body) = parse_body<IdsReq>(req) else { return json_error(400u16, "Invalid JSON") }
+    let items = read_meta()
+    let keep = Vec.new<TrashItem>()
+    for item in move items {
+        if wanted_id(body.ids, item.id) {
+            let target = std.path.join(std.path.join(ocos_dir(), "trash"), "${item.id}-${item.name}")
+            let parent = std.path.parent(target) ?? "."
+            let removed = try {
+                let dir = std.os.DirFd.open_dir(parent)?
+                defer dir.close_quiet()
+                std.os.BorrowedDirFd.unlink_at(std.os.DirFd.borrow_dir(dir), base_name(target), 0i32)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if !removed {
+                keep.push(item)
+            }
+        } else {
+            keep.push(item)
+        }
+    }
+    try {
+        write_meta(move keep)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Done, but the trash index could not be updated"),
+    }
+    http.Response.json(200u16, OkRes { ok: true })
+}
+
+fn api_recent() -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let file = std.path.join(ocos_dir(), "recent.json")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let items = if text.len() == 0u64 {
+        Vec.new<RecentItem>()
+    } else {
+        try {
+            std.json.decode<RecentList>(text)?.items
+        } catch {
+            std.json.Bad { .. } => Vec.new<RecentItem>(),
+        }
+    }
+    http.Response.json(200u16, RecentList { items })
+}
+
+fn api_audit() -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let file = std.path.join(ocos_dir(), "audit.log")
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let lines = Vec.new<str>()
+    for line in text.split("\n") {
+        if line.len() > 0u64 {
+            lines.push(line.clone())
+        }
+    }
+    http.Response.json(200u16, AuditRes { lines })
+}
+
+fn api_opencode() -> http.Response needs { std.sys.Process } {
+    let cmd = std.sys.command("opencode")
+    cmd.args.push("pair")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "opencode is not available"),
+    }
+    let url = ""
+    for word in out.stdout.split(" ") {
+        if word.starts_with("http") {
+            url.push(word.trim())
+            break
+        }
+    }
+    if url.len() == 0u64 {
+        for word in out.stderr.split(" ") {
+            if word.starts_with("http") {
+                url.push(word.trim())
+                break
+            }
+        }
+    }
+    http.Response.json(200u16, OpencodeRes { url })
 }
 
 // ---------------------------------------------------------------- terminal sessions
@@ -595,7 +1099,7 @@ fn serve_static(req: http.Request) -> http.Response needs { std.sys.Fs } {
     reply.into_response(16_777_216u64)
 }
 
-layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.App needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 0u32)?
         b.add(.Get, "/api/bootstrap", 1u32)?
@@ -611,6 +1115,17 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
         b.add(.Post, "/api/term/resize", 9u32)?
         b.add(.Post, "/api/term/close", 10u32)?
         b.add(.Get, "/api/term/caps", 11u32)?
+        b.add(.Put, "/api/fs/write", 14u32)?
+        b.add(.Post, "/api/fs/mkdir", 15u32)?
+        b.add(.Post, "/api/fs/rename", 16u32)?
+        b.add(.Post, "/api/fs/op", 17u32)?
+        b.add(.Post, "/api/fs/trash", 18u32)?
+        b.add(.Get, "/api/trash", 19u32)?
+        b.add(.Post, "/api/trash/restore", 20u32)?
+        b.add(.Post, "/api/trash/delete", 21u32)?
+        b.add(.Get, "/api/recent", 22u32)?
+        b.add(.Get, "/api/audit", 23u32)?
+        b.add(.Get, "/api/opencode", 24u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -637,6 +1152,17 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
             9u32 => api_term_resize(state, req),
             10u32 => api_term_close(state),
             11u32 => http.Response.json(200u16, TermCaps { mode: "poll" }),
+            14u32 => api_fs_write(mut req),
+            15u32 => api_fs_mkdir(mut req),
+            16u32 => api_fs_rename(mut req),
+            17u32 => api_fs_op(mut req),
+            18u32 => api_fs_trash(mut req),
+            19u32 => api_trash_list(),
+            20u32 => api_trash_restore(mut req),
+            21u32 => api_trash_delete(mut req),
+            22u32 => api_recent(),
+            23u32 => api_audit(),
+            24u32 => api_opencode(),
             _ => http.Response.status(404u16),
         }
     }

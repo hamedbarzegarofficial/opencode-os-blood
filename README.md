@@ -5,7 +5,7 @@ Blood program instead of Electron. Built with [Blood](https://blood-lang.org)
 0.0.26 (`anomalyco/blood`), the language OpenCode's own toolchain is set up for
 on this machine.
 
-## Status: Phase 2 done
+## Status: Phase 3 done
 
 | Piece | State |
 | --- | --- |
@@ -13,10 +13,12 @@ on this machine.
 | Static file serving of `../opencode-os/public` (index, CSS, JS, Monaco, fonts, content types, traversal-safe) | done |
 | `GET /api/health` | done |
 | `GET /api/bootstrap` | done |
-| `GET /api/system` (host, uptime, load, memory from `/proc`) | done |
-| Files API: `GET /api/fs/list`, `GET /api/fs/read` (traversal-safe, 2 MiB text cap) | done |
-| Terminal (WebSocket + `pty` package) | next |
-| Trash, audit log | later |
+| `GET /api/system` (host, uptime, load, memory, CPU from `/proc`) | done |
+| Files API: `list`, `read`, `download`, `stat` (traversal-safe, 2 MiB text cap) | done |
+| Terminal over HTTP polling + real `pty` (`open`/`input`/`output`/`resize`/`close`/`caps`) | done |
+| Mutations: `write`, `mkdir`, `rename`, `op` (copy/move), trash (list/restore/delete) | done |
+| Recent list, audit log, embedded OpenCode app (`opencode pair`) | done |
+| Upload of large files (the App serve path caps request bodies at 1 MiB) | later |
 
 ## Run
 
