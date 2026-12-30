@@ -1,0 +1,28 @@
+namespace opencode_os_blood
+
+/// Reads from the pty until the output contains `needle` or the deadline passes.
+fn read_until_contains(mut p: pty.Pty, mut buf: std.bytes.Bytes, needle: str, timeout_ns: u64) -> str needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let budget_ns: u64 = timeout_ns
+    let now: u64 = std.perf.now_ns()
+    let deadline: u64 = if std.u64.MAX - now < budget_ns { std.u64.MAX } else { now + budget_ns }
+    loop {
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) { break text }
+        let cur: u64 = std.perf.now_ns()
+        if cur >= deadline { fail std.sys.io(std.sys.IoKind.TimedOut, needle) }
+        let n: u64 = p.read_within(mut buf, std.time.nanos(deadline - cur))?
+        if n == 0u64 { break text }
+    }
+}
+
+test "a shell runs under a pty and answers a command" {
+    provide { pty.PtySys, std.os.Libc, std.sys.ProcSys } {
+        let opts = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+        let sh = pty.Pty.spawn("/bin/bash", ["--norc", "--noprofile", "-i"], opts)?
+        defer { let _ = pty.Pty.kill_and_close(move sh) }
+        sh.write_all(std.bytes.of_str("echo BLOOD_PTY_OK\n"))?
+        let buf = std.bytes.Bytes.new()
+        let text = read_until_contains(mut sh, mut buf, "BLOOD_PTY_OK\r\nBLOOD_PTY_OK", 5_000_000_000u64)?
+        assert text.contains("BLOOD_PTY_OK")
+    }
+}
