@@ -29,13 +29,23 @@ struct ApiError {
 struct FsEntry {
     name: str,
     kind: str,
-    hidden: bool,
+    size: u64,
+    mtime: u64,
+    ext: str,
 }
 
 @derive(std.Json)
 struct FsList {
     path: str,
     entries: Vec<FsEntry>,
+}
+
+@derive(std.Json)
+struct FsStat {
+    path: str,
+    kind: str,
+    size: u64,
+    mtime: u64,
 }
 
 @derive(std.Json)
@@ -72,6 +82,14 @@ struct TermOutput {
 }
 
 @derive(std.Json)
+struct CpuStat {
+    usage: u64,
+    perCore: Vec<u64>,
+    model: str,
+    count: u64,
+}
+
+@derive(std.Json)
 struct System {
     host: str,
     platform: str,
@@ -81,6 +99,7 @@ struct System {
     load15: f64,
     mem_total: u64,
     mem_available: u64,
+    cpu: CpuStat,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -199,6 +218,53 @@ fn loadavg(text: str, idx: u64) -> f64 {
     0.0f64
 }
 
+fn cpu_line_usage(line: str) -> u64 {
+    let total: u64 = 0u64
+    let idle: u64 = 0u64
+    let i: u64 = 0u64
+    for f in line.trim().split(" ") {
+        if f.len() > 0u64 {
+            let v = std.num.parse_u64(f) ?? 0u64
+            if i >= 1u64 {
+                total += v
+                if i == 4u64 || i == 5u64 {
+                    idle += v
+                }
+            }
+            i += 1u64
+        }
+    }
+    if total == 0u64 {
+        return 0u64
+    }
+    (total - idle) * 100u64 / total
+}
+
+fn cpu_model() -> str needs { std.sys.Fs } {
+    for line in read_proc("/proc/cpuinfo").lines() {
+        if line.starts_with("model name") {
+            let idx = line.find(":") ?? 0u64
+            if idx > 0u64 && idx + 1u64 < line.len() {
+                return line[idx + 1u64..].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+fn cpu_stat() -> CpuStat needs { std.sys.Fs } {
+    let perCore = Vec.new<u64>()
+    let usage: u64 = 0u64
+    for line in read_proc("/proc/stat").lines() {
+        if line.starts_with("cpu ") {
+            usage = cpu_line_usage(line)
+        } else if line.starts_with("cpu") {
+            perCore.push(cpu_line_usage(line))
+        }
+    }
+    CpuStat { usage, perCore, model: cpu_model(), count: perCore.len() }
+}
+
 fn api_system() -> http.Response needs { std.sys.Fs } {
     let uptime_text = read_proc("/proc/uptime")
     let uptime_s = loadavg(uptime_text, 0u64).to_u64()
@@ -215,10 +281,64 @@ fn api_system() -> http.Response needs { std.sys.Fs } {
         load15: loadavg(load_text, 2u64),
         mem_total: proc_value(mem_text, "MemTotal:") * 1024u64,
         mem_available: proc_value(mem_text, "MemAvailable:") * 1024u64,
+        cpu: cpu_stat(),
     })
 }
 
 // ---------------------------------------------------------------- fs api
+
+fn ext_of(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2u64 {
+        return ""
+    }
+    parts.get_cloned(parts.len() - 1u64) ?? ""
+}
+
+fn base_name(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() == 0u64 {
+        return p.clone()
+    }
+    parts.get_cloned(parts.len() - 1u64) ?? ""
+}
+
+fn mime_of(name: str) -> str {
+    let ext = ext_of(name)
+    if ext == "html" {
+        "text/html; charset=utf-8"
+    } else if ext == "css" {
+        "text/css; charset=utf-8"
+    } else if ext == "js" || ext == "mjs" {
+        "text/javascript; charset=utf-8"
+    } else if ext == "json" {
+        "application/json"
+    } else if ext == "png" {
+        "image/png"
+    } else if ext == "jpg" || ext == "jpeg" {
+        "image/jpeg"
+    } else if ext == "gif" {
+        "image/gif"
+    } else if ext == "webp" {
+        "image/webp"
+    } else if ext == "svg" {
+        "image/svg+xml"
+    } else if ext == "pdf" {
+        "application/pdf"
+    } else if ext == "mp4" {
+        "video/mp4"
+    } else if ext == "webm" {
+        "video/webm"
+    } else if ext == "mp3" {
+        "audio/mpeg"
+    } else if ext == "wav" {
+        "audio/wav"
+    } else if ext == "woff2" {
+        "font/woff2"
+    } else {
+        "application/octet-stream"
+    }
+}
 
 fn api_fs_list(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let rel = query_param(std.bytes.to_str(req.query()) ?? "", "path")
@@ -231,9 +351,58 @@ fn api_fs_list(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.s
     }
     let entries = Vec.new<FsEntry>()
     for entry in dirents {
-        entries.push(FsEntry { name: entry.name.clone(), kind: kind_name(entry.kind), hidden: entry.hidden })
+        let full = std.path.join(dir, entry.name)
+        let size: u64 = 0u64
+        let mtime: u64 = 0u64
+        let maybe: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move maybe {
+            .Some(st) => {
+                size = st.len
+                mtime = st.modified.ns.to_u64() / 1_000_000u64
+            },
+            .None => {},
+        }
+        entries.push(FsEntry { name: entry.name.clone(), kind: kind_name(entry.kind), size, mtime, ext: ext_of(entry.name) })
     }
     http.Response.json(200u16, FsList { path: rel, entries })
+}
+
+fn api_fs_download(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rel = query_param(std.bytes.to_str(req.query()) ?? "", "path")
+    let root = workspace_root()
+    let .Some(file) = resolve_under(root, rel) else { return json_error(400u16, "Path escapes the workspace root") }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(file, 64_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(404u16, "Cannot read this file"),
+    }
+    http.Response {
+        status: 200u16,
+        content_type: mime_of(base_name(file)),
+        headers: "",
+        body: http.Body.Bytes(std.bytes.Bytes.into_vec(move bytes)),
+    }
+}
+
+fn api_fs_stat(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rel = query_param(std.bytes.to_str(req.query()) ?? "", "path")
+    let root = workspace_root()
+    let .Some(file) = resolve_under(root, rel) else { return json_error(400u16, "Path escapes the workspace root") }
+    let st = try {
+        std.sys.Fs.lstat(file)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(404u16, "No such file"),
+    }
+    http.Response.json(200u16, FsStat {
+        path: rel,
+        kind: kind_name(st.kind),
+        size: st.len,
+        mtime: st.modified.ns.to_u64() / 1_000_000u64,
+    })
 }
 
 fn api_fs_read(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
@@ -433,6 +602,8 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
         b.add(.Get, "/api/system", 2u32)?
         b.add(.Get, "/api/fs/list", 3u32)?
         b.add(.Get, "/api/fs/read", 4u32)?
+        b.add(.Get, "/api/fs/download", 12u32)?
+        b.add(.Get, "/api/fs/stat", 13u32)?
         b.add(.Get, "/api/term/probe", 5u32)?
         b.add(.Post, "/api/term/open", 6u32)?
         b.add(.Get, "/api/term/output", 7u32)?
@@ -457,6 +628,8 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
             2u32 => api_system(),
             3u32 => api_fs_list(mut req),
             4u32 => api_fs_read(mut req),
+            12u32 => api_fs_download(mut req),
+            13u32 => api_fs_stat(mut req),
             5u32 => api_term_probe(),
             6u32 => api_term_open(state),
             7u32 => api_term_output(state, req),
