@@ -854,6 +854,20 @@ fn api_fs_trash(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.
             let name = base_name(abs)
             let id = new_id()
             let target = std.path.join(std.path.join(ocos_dir(), "trash"), "${id}-${name}")
+            let size: u64 = 0u64
+            let is_dir: bool = false
+            let maybe: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(abs)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move maybe {
+                .Some(st) => {
+                    size = st.len
+                    is_dir = st.kind is .Dir
+                },
+                .None => {},
+            }
             let moved = try {
                 fs_rename(abs, target)?
                 true
@@ -861,7 +875,7 @@ fn api_fs_trash(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.
                 std.os.Errno { .. } => false,
             }
             if moved {
-                items.push(TrashItem { id, name, original: rel.clone(), trashedAt: now_ms(), size: 0u64, isDir: false })
+                items.push(TrashItem { id, name, original: rel.clone(), trashedAt: now_ms(), size, isDir: is_dir })
                 append_audit("trash", rel, "ok")
                 results.push(OpResult { path: rel.clone(), error: "" })
             } else {
@@ -923,21 +937,22 @@ fn api_trash_restore(mut req: http.Request) -> http.Response needs { std.sys.Fs,
     http.Response.json(200u16, OpRes { results })
 }
 
-fn api_trash_delete(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+fn api_trash_delete(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
     let .Some(body) = parse_body<IdsReq>(req) else { return json_error(400u16, "Invalid JSON") }
     let items = read_meta()
     let keep = Vec.new<TrashItem>()
     for item in move items {
         if wanted_id(body.ids, item.id) {
             let target = std.path.join(std.path.join(ocos_dir(), "trash"), "${item.id}-${item.name}")
-            let parent = std.path.parent(target) ?? "."
+            let cmd = std.sys.command("rm")
+            cmd.args.push("-rf")
+            cmd.args.push("--")
+            cmd.args.push(target)
             let removed = try {
-                let dir = std.os.DirFd.open_dir(parent)?
-                defer dir.close_quiet()
-                std.os.BorrowedDirFd.unlink_at(std.os.DirFd.borrow_dir(dir), base_name(target), 0i32)?
+                let _ = std.sys.Process.run_status(cmd)?
                 true
             } catch {
-                std.os.Errno { .. } => false,
+                std.sys.IoError { .. } => false,
             }
             if !removed {
                 keep.push(item)
