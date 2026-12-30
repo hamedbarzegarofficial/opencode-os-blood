@@ -444,6 +444,53 @@ fn api_term_probe() -> http.Response needs { pty.PtySys, std.os.Libc } {
     http.Response.json(200u16, TermProbe { ok: text.contains("BLOOD_TERM_OK"), output: text.clone() })
 }
 
+fn api_caps() -> http.Response {
+    http.Response.json(200u16, CapsRes { terminal: "poll", chunked_upload: true })
+}
+
+/// One slice of an upload: PUT /api/fs/upload/chunk?path=DIR&name=FILE&offset=N
+/// with the raw bytes as the body (each request stays under the body cap).
+fn api_upload_chunk(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let q = std.bytes.to_str(req.query()) ?? ""
+    let dir = query_param(q, "path")
+    let name = query_param(q, "name")
+    let offset = std.num.parse_u64(query_param(q, "offset")) ?? 0u64
+    if name.len() == 0u64 || name.contains("/") {
+        return json_error(400u16, "Invalid file name")
+    }
+    let .Some(target) = resolve_under(workspace_root(), std.path.join(dir, name)) else { return json_error(400u16, "Path escapes the workspace root") }
+    let how = if offset == 0u64 {
+        std.sys.OpenHow.ReadWriteCreateTrunc
+    } else {
+        std.sys.OpenHow.ReadWriteCreate
+    }
+    let fd = try {
+        std.sys.Fs.open_os(std.path.OsPath.from_str(target), how)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Cannot open the upload target"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let body = req.body_bytes()
+    let written: u64 = 0u64
+    while written < body.len() {
+        let n = try {
+            std.os.Fd.pwrite(fd, body[written..], offset + written)?
+        } catch {
+            std.os.Errno { .. } => return json_error(500u16, "Write failed"),
+        }
+        if n == 0u64 {
+            return json_error(500u16, "Write failed")
+        }
+        written += n
+    }
+    let size = try {
+        std.sys.Fs.lstat(target)?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    http.Response.json(200u16, UploadChunk { ok: true, size })
+}
+
 // ---------------------------------------------------------------- mutations
 
 @derive(std.Json)
@@ -486,6 +533,18 @@ struct WriteRes {
     path: str,
     mtime: u64,
     size: u64,
+}
+
+@derive(std.Json, Copy)
+struct UploadChunk {
+    ok: bool,
+    size: u64,
+}
+
+@derive(std.Json)
+struct CapsRes {
+    terminal: str,
+    chunked_upload: bool,
 }
 
 @derive(std.Json, Copy)
@@ -1126,6 +1185,8 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
         b.add(.Get, "/api/recent", 22u32)?
         b.add(.Get, "/api/audit", 23u32)?
         b.add(.Get, "/api/opencode", 24u32)?
+        b.add(.Get, "/api/caps", 25u32)?
+        b.add(.Put, "/api/fs/upload/chunk", 26u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1163,6 +1224,8 @@ layer Desktop.Server(state: std.sync.Shared<std.sync.Mutex<TermState>>): http.Ap
             22u32 => api_recent(),
             23u32 => api_audit(),
             24u32 => api_opencode(),
+            25u32 => api_caps(),
+            26u32 => api_upload_chunk(mut req),
             _ => http.Response.status(404u16),
         }
     }

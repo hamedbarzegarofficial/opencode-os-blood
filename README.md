@@ -18,7 +18,8 @@ on this machine.
 | Terminal over HTTP polling + real `pty` (`open`/`input`/`output`/`resize`/`close`/`caps`) | done |
 | Mutations: `write`, `mkdir`, `rename`, `op` (copy/move), trash (list/restore/delete) | done |
 | Recent list, audit log, embedded OpenCode app (`opencode pair`) | done |
-| Upload of large files (the App serve path caps request bodies at 1 MiB) | later |
+| `GET /api/caps` (terminal: poll, chunked_upload: true) | done |
+| Chunked upload (`/api/fs/upload/chunk`, any size; each request stays under the 1 MiB body cap) | done |
 
 ## Run
 
